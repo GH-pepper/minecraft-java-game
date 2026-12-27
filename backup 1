@@ -1,0 +1,181 @@
+package com.example.client;
+
+import com.example.ExampleMod;
+import com.mojang.blaze3d.platform.InputConstants;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.minecraft.ChatFormatting;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.MultiLineEditBox;
+import net.minecraft.client.gui.components.StringWidget;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.phys.BlockHitResult;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class ExampleModClient implements ClientModInitializer {
+	@Override
+	public void onInitializeClient() {
+		KeyMapping.Category category = KeyMapping.Category.register(
+				Identifier.fromNamespaceAndPath("commandpanel", "main"));
+		KeyMapping openKey = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.commandpanel.open", InputConstants.KEY_J, category));
+
+		ClientTickEvents.END_CLIENT_TICK.register(client -> {
+			while (openKey.consumeClick()) {
+				if (client.player != null && client.gui.screen() == null
+						&& client.hitResult instanceof BlockHitResult hit) {
+					ClientPlayNetworking.send(new ExampleMod.Request(hit.getBlockPos()));
+				}
+			}
+		});
+
+		ClientPlayNetworking.registerGlobalReceiver(ExampleMod.Show.TYPE, (payload, context) ->
+				context.client().gui.setScreen(
+						new CommandChainScreen(payload.positions(), payload.commands())));
+	}
+}
+
+class CommandChainScreen extends Screen {
+	private static final ChatFormatting[] COLORS = {
+			ChatFormatting.GREEN, ChatFormatting.LIGHT_PURPLE, ChatFormatting.GOLD,
+			ChatFormatting.AQUA, ChatFormatting.YELLOW};
+
+	private final List<BlockPos> positions;
+	private final List<String> commands;
+	private final List<StringWidget> preview = new ArrayList<>();
+	private int current = 0;
+	private int scroll = 0;
+
+	CommandChainScreen(List<BlockPos> positions, List<String> commands) {
+		super(Component.literal("커맨드 블록 편집"));
+		this.positions = new ArrayList<>(positions);
+		this.commands = new ArrayList<>(commands);
+	}
+
+	@Override
+	protected void init() {
+		preview.clear();
+		int half = this.width / 2;
+
+		addRenderableWidget(new StringWidget(8, 8, half, 10,
+				Component.literal("블록 " + (current + 1) + " / " + commands.size()), this.font));
+
+		MultiLineEditBox box = MultiLineEditBox.builder().setX(8).setY(22)
+				.build(this.font, half - 12, this.height - 56, Component.literal("명령어"));
+		box.setCharacterLimit(100000);
+		box.setValue(format(commands.get(current)));
+		box.setValueListener(text -> {
+			commands.set(current, text.replaceAll("\n *", ""));
+			refreshPreview();
+		});
+		addRenderableWidget(box);
+		refreshPreview();
+
+		int bottom = this.height - 28;
+
+		addRenderableWidget(Button.builder(Component.literal("<"), b -> move(-1))
+				.bounds(half - 130, bottom, 20, 20).build());
+		addRenderableWidget(Button.builder(Component.literal("저장"), b -> {
+			ClientPlayNetworking.send(new ExampleMod.Save(positions, commands));
+			onClose();
+		}).bounds(half - 105, bottom, 100, 20).build());
+		addRenderableWidget(Button.builder(Component.literal("취소"), b -> onClose())
+				.bounds(half + 5, bottom, 100, 20).build());
+		addRenderableWidget(Button.builder(Component.literal(">"), b -> move(1))
+				.bounds(half + 110, bottom, 20, 20).build());
+	}
+
+	private void move(int amount) {
+		current = Math.max(0, Math.min(commands.size() - 1, current + amount));
+		scroll = 0;
+		rebuildWidgets();
+	}
+
+	@Override
+	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+		if (mouseX > this.width / 2.0) {
+			scroll = Math.max(0, scroll - (int) Math.signum(scrollY) * 3);
+			refreshPreview();
+			return true;
+		}
+		return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+	}
+
+	// 오른쪽 색상 미리보기를 다시 그린다
+	private void refreshPreview() {
+		preview.forEach(this::removeWidget);
+		preview.clear();
+
+		String[] lines = format(commands.get(current)).split("\n", -1);
+		int rows = Math.max(1, (this.height - 56) / 10);
+		scroll = Math.min(scroll, Math.max(0, lines.length - rows));
+		int maxWidth = this.width / 2 - 12;
+		int depth = 0;
+
+		for (int i = 0; i < Math.min(lines.length, scroll + rows); i++) {
+			MutableComponent line = Component.empty();
+			int used = 0;
+			for (char c : lines[i].toCharArray()) {
+				if (c == '}' || c == ']') depth = Math.max(0, depth - 1);
+				ChatFormatting color = depth == 0 && c != '{' && c != '['
+						? ChatFormatting.WHITE : COLORS[depth % COLORS.length];
+				if (c == '{' || c == '[') depth++;
+
+				used += this.font.width(String.valueOf(c));
+				if (used <= maxWidth) {
+					line.append(Component.literal(String.valueOf(c)).withStyle(color));
+				}
+			}
+			if (i >= scroll) {
+				StringWidget widget = new StringWidget(this.width / 2 + 4,
+						22 + (i - scroll) * 10, maxWidth, 10, line, this.font);
+				preview.add(addRenderableWidget(widget));
+			}
+		}
+	}
+
+	// 괄호와 쉼표에서 줄을 바꾸고 들여쓰기한다
+	private static String format(String command) {
+		StringBuilder out = new StringBuilder();
+		int depth = 0;
+		char quote = 0;
+		boolean escaped = false;
+		boolean newLine = false;
+
+		for (char c : command.toCharArray()) {
+			if (quote != 0) {
+				out.append(c);
+				if (escaped) escaped = false;
+				else if (c == '\\') escaped = true;
+				else if (c == quote) quote = 0;
+				continue;
+			}
+			boolean close = c == '}' || c == ']';
+			if (close) depth = Math.max(0, depth - 1);
+
+			// 원래 있던 공백은 줄 끝에 남겨서 저장할 때 사라지지 않게 한다
+			if ((newLine || close || c == '{' || c == '[') && c != ' ' && out.length() > 0) {
+				out.append('\n').append(" ".repeat(depth));
+				newLine = false;
+			}
+			out.append(c);
+
+			if (c == '"' || c == '\'') quote = c;
+			if (c == '{' || c == '[') {
+				depth++;
+				newLine = true;
+			}
+			if (c == ',') newLine = true;
+		}
+		return out.toString();
+	}
+}
